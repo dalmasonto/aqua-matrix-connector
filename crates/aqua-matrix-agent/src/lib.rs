@@ -2654,6 +2654,7 @@ const STREAM_EDIT_INTERVAL: Duration = Duration::from_millis(700);
 ///   * markdown gains an HTML `formatted_body` (≈1.2–1.5× for prose, more for lists/code),
 ///   * an edit embeds a full **second copy** of the content in `m.new_content` (≈2×),
 ///   * Megolm encryption base64-expands the whole event (≈1.33×).
+///
 /// So `B` bytes of markdown become roughly `2 × 1.4 × 1.33 × B ≈ 3.7·B` (plus JSON
 /// overhead) on the wire. At the old 16,000-byte cap that reached ~60–120 KB and
 /// tripped **413 M_TOO_LARGE**; 6,000 B keeps even a heavily-formatted encrypted
