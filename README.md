@@ -56,7 +56,8 @@ cargo build
 | `--matrix-url` | `MATRIX_URL` | `https://matrix.inblock.io` | Matrix homeserver URL |
 | `--client-id` | `OIDC_CLIENT_ID` | (required) | OIDC client ID |
 | `--redirect-uri` | `OIDC_REDIRECT_URI` | (required) | OIDC redirect URI |
-| `--target` | | | Matrix user ID to message |
+| `--target` | `AGENT_TARGET` | | Matrix user ID to message |
+| `--room-id` | `AGENT_ROOM_ID` | | Joined Matrix room ID (`!...`) to message/read instead of resolving a 1:1 DM via `--target` |
 | `--store-dir` | `AGENT_STORE_DIR` | `~/.aqua-matrix-agent` | SQLite session store directory |
 | `--message` | | | Message text to send |
 | `--mention` | | | MXID to @mention in `--message` (`m.mentions.user_ids` + matrix.to pill), so the user is notified even in a mentions-only room |

@@ -1,6 +1,9 @@
-use anyhow::{Context, Result};
-use aqua_matrix_agent::{did_from_key_file, load_dotenv, AgentClient, AgentConfig, RoomMention};
+use anyhow::{bail, Result};
+use aqua_matrix_agent::{
+    did_from_key_file, load_dotenv, parse_room_id, AgentClient, AgentConfig, RoomMention,
+};
 use clap::Parser;
+use matrix_sdk::ruma::OwnedRoomId;
 use std::path::PathBuf;
 
 #[derive(Parser)]
@@ -35,9 +38,18 @@ struct Args {
     #[arg(
         long,
         env = "AGENT_TARGET",
-        help = "Matrix user ID to message (set AGENT_TARGET, e.g. via a .env file; required for --message/--read)"
+        help = "Matrix user ID to message (set AGENT_TARGET, e.g. via a .env file; required for --message/--read unless --room-id is set)"
     )]
     target: Option<String>,
+
+    #[arg(
+        long,
+        env = "AGENT_ROOM_ID",
+        value_name = "ROOM_ID",
+        value_parser = parse_room_id_arg,
+        help = "Joined Matrix room ID (!...) to message/read instead of resolving a 1:1 DM via --target"
+    )]
+    room_id: Option<OwnedRoomId>,
 
     #[arg(long, env = "AGENT_STORE_DIR")]
     store_dir: Option<PathBuf>,
@@ -68,7 +80,7 @@ struct Args {
     )]
     mention_name: Option<String>,
 
-    #[arg(long, help = "Read recent messages from the DM room")]
+    #[arg(long, help = "Read recent messages from the DM room (or --room-id)")]
     read: bool,
 
     #[arg(long, default_value = "20")]
@@ -92,6 +104,16 @@ struct Args {
     avatar: Option<String>,
 }
 
+fn parse_room_id_arg(s: &str) -> std::result::Result<OwnedRoomId, String> {
+    parse_room_id(s).map_err(|e| e.to_string())
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Destination<'a> {
+    Room(&'a str),
+    Dm(&'a str),
+}
+
 impl Args {
     /// The user `--mention` names, with the pill text from `--mention-name`
     /// (the MXID itself when that is absent). `None` without `--mention`.
@@ -100,6 +122,21 @@ impl Args {
             user_id,
             display: self.mention_name.as_deref().unwrap_or(user_id),
         })
+    }
+
+    /// Resolve the target room or 1:1 DM destination for `--message` / `--read`.
+    /// `--room-id` takes precedence over `--target` so `.env` files that already
+    /// define `AGENT_TARGET` can be overridden with `--room-id` / `AGENT_ROOM_ID`.
+    fn destination(&self) -> Result<Destination<'_>> {
+        if let Some(ref room_id) = self.room_id {
+            return Ok(Destination::Room(room_id.as_str()));
+        }
+        if let Some(ref target) = self.target {
+            return Ok(Destination::Dm(target.as_str()));
+        }
+        bail!(
+            "no destination set — pass --room-id / AGENT_ROOM_ID or --target / AGENT_TARGET (see .env.example)"
+        );
     }
 }
 
@@ -125,6 +162,7 @@ async fn main() -> Result<()> {
 
     // Reject a malformed --mention before connecting, not after the
     // connect/sync has spent seconds of the access token's short life.
+    // (--room-id is already validated at parse time via parse_room_id_arg.)
     if let (Some(msg), Some(m)) = (args.message.as_deref(), args.mention()) {
         aqua_matrix_agent::dm_content(msg, Some(&m))?;
     }
@@ -133,6 +171,14 @@ async fn main() -> Result<()> {
         println!("{}", did_from_key_file(&args.key_file)?);
         return Ok(());
     }
+
+    // --message / --read need either --room-id or --target; check before
+    // connecting so a missing destination fails fast without burning auth time.
+    let destination = if args.message.is_some() || args.read {
+        Some(args.destination()?)
+    } else {
+        None
+    };
 
     let config = AgentConfig {
         key_file: args.key_file.clone(),
@@ -176,45 +222,55 @@ async fn main() -> Result<()> {
         }
     }
 
-    // --message / --read need a target; resolve it once with a clear error if
-    // neither --target nor AGENT_TARGET (e.g. from .env) was provided.
-    if args.message.is_some() || args.read {
-        let target = args
-            .target
-            .as_deref()
-            .context("no target set — pass --target or set AGENT_TARGET (see .env.example)")?;
-
+    if let Some(dest) = destination {
         if let Some(ref msg) = args.message {
             // Self-healing send: siwx-oidc access tokens live only ~300s and the
             // restored matrix-sdk client can't refresh them itself, so a slow
             // connect() could leave us sending on an expired token (the live
-            // M_UNKNOWN_TOKEN failure). send_dm_self_healing proactively rotates
-            // a near-expiry token and re-auths-and-retries on a dead one, all
+            // M_UNKNOWN_TOKEN failure). Both DM and joined-room paths proactively
+            // rotate a near-expiry token and re-auth-and-retry on a dead one, all
             // non-interactively from the persisted refresh token / the did:key.
             // --mention adds a real @mention (m.mentions.user_ids + pill);
-            // without it the content is exactly the plain Markdown DM.
-            let event_id = agent
-                .send_dm_self_healing_with_mention(target, msg, args.mention().as_ref())
-                .await?;
-            println!("sent to {target}: {msg} (event: {event_id})");
+            // without it the content is exactly plain Markdown.
+            match dest {
+                Destination::Room(room_id) => {
+                    let event_id = agent
+                        .send_room_self_healing_with_mention(room_id, msg, args.mention().as_ref())
+                        .await?;
+                    println!("sent to {room_id}: {msg} (event: {event_id})");
+                }
+                Destination::Dm(target) => {
+                    let event_id = agent
+                        .send_dm_self_healing_with_mention(target, msg, args.mention().as_ref())
+                        .await?;
+                    println!("sent to {target}: {msg} (event: {event_id})");
+                }
+            }
         }
 
         if args.read {
             if args.message.is_some() {
                 agent.sync_once().await?;
             }
-            match agent.dm_room_id(target).await? {
-                Some(room_id) => {
-                    let messages = agent.messages(&room_id, args.read_limit).await?;
-                    if messages.is_empty() {
-                        println!("no messages found");
-                    } else {
-                        for msg in &messages {
-                            println!("[{}] {}: {}", msg.timestamp_ms, msg.sender, msg.body);
-                        }
+            let room_id = match dest {
+                Destination::Room(room_id) => Some(room_id.to_string()),
+                Destination::Dm(target) => {
+                    let id = agent.dm_room_id(target).await?;
+                    if id.is_none() {
+                        println!("no DM room found with {target}");
+                    }
+                    id
+                }
+            };
+            if let Some(room_id) = room_id {
+                let messages = agent.messages(&room_id, args.read_limit).await?;
+                if messages.is_empty() {
+                    println!("no messages found");
+                } else {
+                    for msg in &messages {
+                        println!("[{}] {}: {}", msg.timestamp_ms, msg.sender, msg.body);
                     }
                 }
-                None => println!("no DM room found with {target}"),
             }
         }
     }
@@ -231,10 +287,55 @@ async fn main() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::{Mutex, MutexGuard};
 
     const USER: &str = "@alice:example.org";
+    const ROOM_V11: &str = "!abc:matrix.inblock.io";
+    const ROOM_V12: &str = "!4wudja6pmJV_VOpKxjr_Gz8_Kyim7KIcwlMEu7NDo2Q";
+
+    static ENV_LOCK: Mutex<()> = Mutex::new(());
+
+    /// Serializes CLI env tests and restores `AGENT_ROOM_ID` / `AGENT_TARGET`
+    /// on drop so host env vars and parallel test threads never interfere.
+    struct EnvGuard {
+        _lock: MutexGuard<'static, ()>,
+        saved: Vec<(&'static str, Option<String>)>,
+    }
+
+    impl EnvGuard {
+        fn with(overrides: &[(&'static str, Option<&str>)]) -> Self {
+            let lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let mut saved = Vec::new();
+            for key in ["AGENT_ROOM_ID", "AGENT_TARGET"] {
+                saved.push((key, std::env::var(key).ok()));
+                std::env::remove_var(key);
+            }
+            for &(key, val) in overrides {
+                if !saved.iter().any(|(k, _)| *k == key) {
+                    saved.push((key, std::env::var(key).ok()));
+                }
+                match val {
+                    Some(v) => std::env::set_var(key, v),
+                    None => std::env::remove_var(key),
+                }
+            }
+            Self { _lock: lock, saved }
+        }
+    }
+
+    impl Drop for EnvGuard {
+        fn drop(&mut self) {
+            for (key, val) in &self.saved {
+                match val {
+                    Some(v) => std::env::set_var(key, v),
+                    None => std::env::remove_var(key),
+                }
+            }
+        }
+    }
 
     fn content_json(argv: &[&str]) -> serde_json::Value {
+        let _env = EnvGuard::with(&[]);
         let args = Args::try_parse_from(argv).unwrap();
         let msg = args.message.as_deref().unwrap();
         let content = aqua_matrix_agent::dm_content(msg, args.mention().as_ref()).unwrap();
@@ -291,6 +392,7 @@ mod tests {
     /// `--mention` needs a `--message`, `--mention-name` needs a `--mention`.
     #[test]
     fn mention_flags_require_their_parent() {
+        let _env = EnvGuard::with(&[]);
         assert!(Args::try_parse_from(["aqua-matrix-agent", "--mention", USER]).is_err());
         assert!(Args::try_parse_from([
             "aqua-matrix-agent",
@@ -300,5 +402,130 @@ mod tests {
             "A"
         ])
         .is_err());
+    }
+
+    /// `--room-id` accepts both pre-v12 (`!opaque:server`) and v12 (`!opaque`)
+    /// room IDs without requiring `--target`.
+    #[test]
+    fn room_id_flag_parses_without_target() {
+        let _env = EnvGuard::with(&[]);
+        for room_id in [ROOM_V11, ROOM_V12] {
+            let args = Args::try_parse_from([
+                "aqua-matrix-agent",
+                "--room-id",
+                room_id,
+                "--message",
+                "hi",
+            ])
+            .unwrap();
+            assert!(args.target.is_none());
+            assert_eq!(args.destination().unwrap(), Destination::Room(room_id));
+
+            let read_args =
+                Args::try_parse_from(["aqua-matrix-agent", "--room-id", room_id, "--read"])
+                    .unwrap();
+            assert_eq!(read_args.destination().unwrap(), Destination::Room(room_id));
+        }
+    }
+
+    /// `AGENT_ROOM_ID` env var populates `--room-id` without requiring `--target`.
+    #[test]
+    fn room_id_from_env_without_target() {
+        for room_id in [ROOM_V11, ROOM_V12] {
+            let _env = EnvGuard::with(&[("AGENT_ROOM_ID", Some(room_id))]);
+            let args = Args::try_parse_from(["aqua-matrix-agent", "--message", "hi"]).unwrap();
+            assert!(args.target.is_none());
+            assert_eq!(args.destination().unwrap(), Destination::Room(room_id));
+        }
+    }
+
+    /// Invalid room IDs (missing `!`, bare `!`, empty local/server, whitespace)
+    /// are rejected at parse time before connecting.
+    #[test]
+    fn room_id_rejects_invalid_values() {
+        let _env = EnvGuard::with(&[]);
+        for bad in [
+            "",
+            "!",
+            "abc:matrix.inblock.io",
+            "#alias:matrix.inblock.io",
+            USER,
+            "!:matrix.inblock.io",
+            "!abc:",
+            "!a b:matrix.inblock.io",
+        ] {
+            assert!(
+                Args::try_parse_from(["aqua-matrix-agent", "--room-id", bad, "--message", "hi"])
+                    .is_err(),
+                "--room-id {bad:?} must be rejected"
+            );
+        }
+        drop(_env);
+
+        let _env = EnvGuard::with(&[("AGENT_ROOM_ID", Some("not-a-room-id"))]);
+        assert!(Args::try_parse_from(["aqua-matrix-agent", "--message", "hi"]).is_err());
+    }
+
+    /// Existing `--target` DM parsing is unchanged, `--room-id` overrides
+    /// `--target` when both are set, and missing both gives a clear error.
+    #[test]
+    fn target_dm_parsing_unchanged_and_room_id_takes_precedence() {
+        let _env = EnvGuard::with(&[]);
+        let dm = Args::try_parse_from(["aqua-matrix-agent", "--target", USER, "--message", "hi"])
+            .unwrap();
+        assert_eq!(dm.destination().unwrap(), Destination::Dm(USER));
+
+        let both = Args::try_parse_from([
+            "aqua-matrix-agent",
+            "--target",
+            USER,
+            "--room-id",
+            ROOM_V12,
+            "--message",
+            "hi",
+        ])
+        .unwrap();
+        assert_eq!(both.destination().unwrap(), Destination::Room(ROOM_V12));
+
+        let neither = Args::try_parse_from(["aqua-matrix-agent", "--message", "hi"]).unwrap();
+        let err = neither.destination().unwrap_err().to_string();
+        assert!(
+            err.contains("--room-id") && err.contains("--target"),
+            "{err}"
+        );
+    }
+
+    /// Combining `--room-id` with `--mention` / `--mention-name` resolves the
+    /// room destination and keeps the `m.mentions` + `matrix.to` pill intact.
+    #[test]
+    fn room_id_with_mention_preserves_pill() {
+        let _env = EnvGuard::with(&[]);
+        let args = Args::try_parse_from([
+            "aqua-matrix-agent",
+            "--room-id",
+            ROOM_V12,
+            "--message",
+            "[aqua/nuc10] CRITICAL: disk full",
+            "--mention",
+            USER,
+            "--mention-name",
+            "Alice",
+        ])
+        .unwrap();
+        assert_eq!(args.destination().unwrap(), Destination::Room(ROOM_V12));
+        let content = aqua_matrix_agent::dm_content(
+            args.message.as_deref().unwrap(),
+            args.mention().as_ref(),
+        )
+        .unwrap();
+        let v = serde_json::to_value(&content).unwrap();
+        assert_eq!(v["m.mentions"]["user_ids"], serde_json::json!([USER]));
+        let html = v["formatted_body"].as_str().unwrap();
+        assert!(
+            html.ends_with(&format!(
+                "<a href=\"https://matrix.to/#/{USER}\">Alice</a></p>"
+            )),
+            "{html}"
+        );
     }
 }
