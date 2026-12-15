@@ -332,6 +332,7 @@ pub fn build_call_encryption_keys_content(
 /// Element-side validation of an encryption_keys payload (mirrors
 /// `ToDeviceKeyTransport.getValidEventContent`). Returns `Ok(())` only when
 /// Element would accept and install the key.
+#[cfg(test)]
 pub fn element_call_accepts_encryption_keys(
     content: &serde_json::Value,
 ) -> Result<(), &'static str> {

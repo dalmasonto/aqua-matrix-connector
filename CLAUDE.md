@@ -196,7 +196,8 @@ your own. Precedence, high → low: explicit CLI flag > process env (e.g. system
 | `--matrix-url` | `MATRIX_URL` | `https://matrix.inblock.io` | Matrix homeserver URL |
 | `--client-id` | `OIDC_CLIENT_ID` | auto-registered | OIDC client ID |
 | `--redirect-uri` | `OIDC_REDIRECT_URI` | `http://localhost:0/callback` | OIDC redirect URI |
-| `--target` | `AGENT_TARGET` | none (required for `--message`/`--read`) | Matrix user ID to message; set via `.env` (see `.env.example`) |
+| `--target` | `AGENT_TARGET` | none (required for `--message`/`--read` unless `--room-id` is set) | Matrix user ID to message; set via `.env` (see `.env.example`) |
+| `--room-id` | `AGENT_ROOM_ID` | none | Joined Matrix room ID (`!opaque:server` or v12 `!opaque`) to message/read instead of resolving a 1:1 DM via `--target` |
 | `--store-dir` | `AGENT_STORE_DIR` | `~/.aqua-matrix-agent` | SQLite + config directory |
 | `--device-id` | `AGENT_DEVICE_ID` | derived `AQUA_<sha256(did)[..12]>` | Pin a stable Matrix device_id; omit to derive one from the DID |
 | `--message` | | | Message text to send |

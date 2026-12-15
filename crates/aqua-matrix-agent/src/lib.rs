@@ -2174,25 +2174,132 @@ fn html_escape(s: &str) -> String {
         .replace('"', "&quot;")
 }
 
-impl AgentClient {
+/// Validate a Matrix room ID string before using it against the homeserver.
+///
+/// Accepts both pre-v12 room IDs (`!opaque:server`) and room-version-12 room
+/// IDs (`!opaque`, with no `:server` suffix). Rejects missing leading `'!'`,
+/// empty localpart/server around `':'`, whitespace, NUL bytes, or anything
+/// rejected by [`RoomId::parse`].
+pub fn parse_room_id(room_id: &str) -> Result<OwnedRoomId> {
+    let rest = room_id.strip_prefix('!').ok_or_else(|| {
+        anyhow!("invalid room_id {room_id:?}: must start with '!' (e.g. !opaque:server or !opaque)")
+    })?;
+    if rest.is_empty() || room_id.chars().any(char::is_whitespace) {
+        return Err(anyhow!(
+            "invalid room_id {room_id:?}: must be !opaque:server or !opaque with no whitespace"
+        ));
+    }
+    if let Some((local, server)) = rest.split_once(':') {
+        if local.is_empty() || server.is_empty() {
+            return Err(anyhow!(
+                "invalid room_id {room_id:?}: localpart and server name around ':' must be non-empty"
+            ));
+        }
+    }
+    RoomId::parse(room_id).map_err(|e| anyhow!("invalid room_id {room_id:?}: {e}"))
+}
 
-    /// [`send_dm`] bounded by [`SEND_ATTEMPT_TIMEOUT`] so a server-5xx that
-    /// matrix-sdk would otherwise retry internally for minutes can't silently
-    /// consume the access token's whole lifetime. A timeout is surfaced as a
-    /// normal error so the caller's self-heal logic runs.
-    async fn send_dm_bounded(
+/// Destination for [`AgentClient::send_self_healing_with_mention`].
+#[derive(Clone, Copy)]
+enum SelfHealingDest<'a> {
+    Dm(&'a str),
+    Room(&'a str),
+}
+
+impl AgentClient {
+    /// Single send attempt into an already-joined room, failing immediately if
+    /// the agent has not joined `room_id`.
+    async fn send_joined_room_content(
         &self,
-        target: &str,
+        room_id: &str,
         content: RoomMessageEventContent,
     ) -> Result<String> {
-        match tokio::time::timeout(SEND_ATTEMPT_TIMEOUT, self.send_dm_content(target, content))
+        let room = self.joined_room(room_id)?;
+        let resp = room
+            .send(content)
             .await
-        {
+            .context("failed to send room message")?;
+        Ok(resp.response.event_id.to_string())
+    }
+
+    /// Single one-shot send bounded by [`SEND_ATTEMPT_TIMEOUT`] so a server-5xx
+    /// that matrix-sdk would otherwise retry internally for minutes can't
+    /// silently consume the access token's whole lifetime. A timeout is surfaced
+    /// as a normal error so the caller's self-heal logic runs.
+    async fn send_attempt_bounded(
+        &self,
+        dest: SelfHealingDest<'_>,
+        content: RoomMessageEventContent,
+    ) -> Result<String> {
+        let send = async {
+            match dest {
+                SelfHealingDest::Dm(target) => self.send_dm_content(target, content).await,
+                SelfHealingDest::Room(room_id) => {
+                    self.send_joined_room_content(room_id, content).await
+                }
+            }
+        };
+        match tokio::time::timeout(SEND_ATTEMPT_TIMEOUT, send).await {
             Ok(res) => res,
             Err(_) => Err(anyhow!(
                 "send timed out after {}s (homeserver not acknowledging the event)",
                 SEND_ATTEMPT_TIMEOUT.as_secs()
             )),
+        }
+    }
+
+    async fn send_self_healing_with_mention(
+        &mut self,
+        dest: SelfHealingDest<'_>,
+        message: &str,
+        mention: Option<&RoomMention<'_>>,
+    ) -> Result<String> {
+        let content = dm_content(message, mention)?;
+
+        // 1. Proactive refresh: never send on a token that is about to expire.
+        if self.token_seconds_left() < TOKEN_REFRESH_MARGIN {
+            tracing::info!(
+                "access token has {}s left (< {}s margin); rotating before send",
+                self.token_seconds_left(),
+                TOKEN_REFRESH_MARGIN
+            );
+            if let Err(e) = self.reauth_inner(true).await {
+                // Don't hard-fail yet — the current token may still have a few
+                // seconds; let the send attempt (and the reactive path) decide.
+                tracing::warn!(
+                    "proactive reauth failed: {e:#}; attempting send with current token"
+                );
+            }
+        }
+
+        // 2. First send attempt (bounded).
+        match self.send_attempt_bounded(dest, content.clone()).await {
+            Ok(id) => return Ok(id),
+            Err(e) if is_server_internal_error(&e) => {
+                return Err(e).context(
+                    "homeserver rejected the send with a 5xx/Internal server error — \
+                     this is a server-side fault (reads/auth work, message persistence does not), \
+                     not a token or client problem; retrying will not help",
+                );
+            }
+            Err(e) if is_unknown_token(&e) => {
+                tracing::warn!(
+                    "send rejected with M_UNKNOWN_TOKEN; re-authenticating and retrying once"
+                );
+                self.reauth_inner(true)
+                    .await
+                    .context("re-auth after M_UNKNOWN_TOKEN failed")?;
+            }
+            Err(e) => return Err(e),
+        }
+
+        // 3. Post-reauth retry (only reached on a token rejection above).
+        match self.send_attempt_bounded(dest, content).await {
+            Ok(id) => Ok(id),
+            Err(e) if is_server_internal_error(&e) => Err(e).context(
+                "homeserver still returns a 5xx after re-authentication — server-side send fault",
+            ),
+            Err(e) => Err(e).context("send still failed after re-authentication"),
         }
     }
 
@@ -2232,53 +2339,25 @@ impl AgentClient {
         message: &str,
         mention: Option<&RoomMention<'_>>,
     ) -> Result<String> {
-        let content = dm_content(message, mention)?;
+        self.send_self_healing_with_mention(SelfHealingDest::Dm(target), message, mention)
+            .await
+    }
 
-        // 1. Proactive refresh: never send on a token that is about to expire.
-        if self.token_seconds_left() < TOKEN_REFRESH_MARGIN {
-            tracing::info!(
-                "access token has {}s left (< {}s margin); rotating before send",
-                self.token_seconds_left(),
-                TOKEN_REFRESH_MARGIN
-            );
-            if let Err(e) = self.reauth_inner(true).await {
-                // Don't hard-fail yet — the current token may still have a few
-                // seconds; let the send attempt (and the reactive path) decide.
-                tracing::warn!(
-                    "proactive reauth failed: {e:#}; attempting send with current token"
-                );
-            }
-        }
-
-        // 2. First send attempt (bounded).
-        match self.send_dm_bounded(target, content.clone()).await {
-            Ok(id) => return Ok(id),
-            Err(e) if is_server_internal_error(&e) => {
-                return Err(e).context(
-                    "homeserver rejected the send with a 5xx/Internal server error — \
-                     this is a server-side fault (reads/auth work, message persistence does not), \
-                     not a token or client problem; retrying will not help",
-                );
-            }
-            Err(e) if is_unknown_token(&e) => {
-                tracing::warn!(
-                    "send rejected with M_UNKNOWN_TOKEN; re-authenticating and retrying once"
-                );
-                self.reauth_inner(true)
-                    .await
-                    .context("re-auth after M_UNKNOWN_TOKEN failed")?;
-            }
-            Err(e) => return Err(e),
-        }
-
-        // 3. Post-reauth retry (only reached on a token rejection above).
-        match self.send_dm_bounded(target, content).await {
-            Ok(id) => Ok(id),
-            Err(e) if is_server_internal_error(&e) => Err(e).context(
-                "homeserver still returns a 5xx after re-authentication — server-side send fault",
-            ),
-            Err(e) => Err(e).context("send still failed after re-authentication"),
-        }
+    /// Token-resilient send into an already-joined room (by room ID) for the
+    /// one-shot CLI. Mirrors [`send_dm_self_healing_with_mention`]: builds the
+    /// message with [`dm_content`] (plain Markdown, or `m.mentions` + `matrix.to`
+    /// pill when `mention` is `Some`), proactively rotates a near-expiry token,
+    /// fails fast on 5xx server faults, and re-authenticates once on
+    /// `M_UNKNOWN_TOKEN`. Rejects rooms the agent has not joined.
+    pub async fn send_room_self_healing_with_mention(
+        &mut self,
+        room_id: &str,
+        message: &str,
+        mention: Option<&RoomMention<'_>>,
+    ) -> Result<String> {
+        parse_room_id(room_id)?;
+        self.send_self_healing_with_mention(SelfHealingDest::Room(room_id), message, mention)
+            .await
     }
 
     /// Upsert this agent's fleet-registry entry in global account data under
@@ -2575,6 +2654,7 @@ const STREAM_EDIT_INTERVAL: Duration = Duration::from_millis(700);
 ///   * markdown gains an HTML `formatted_body` (≈1.2–1.5× for prose, more for lists/code),
 ///   * an edit embeds a full **second copy** of the content in `m.new_content` (≈2×),
 ///   * Megolm encryption base64-expands the whole event (≈1.33×).
+///
 /// So `B` bytes of markdown become roughly `2 × 1.4 × 1.33 × B ≈ 3.7·B` (plus JSON
 /// overhead) on the wire. At the old 16,000-byte cap that reached ~60–120 KB and
 /// tripped **413 M_TOO_LARGE**; 6,000 B keeps even a heavily-formatted encrypted
@@ -4051,6 +4131,73 @@ mod tests {
             msg.contains("!call:matrix.inblock.io") && msg.contains("not found"),
             "unknown room must read as not found, got: {msg}"
         );
+    }
+
+    #[test]
+    fn parse_room_id_accepts_v1_through_v12_and_rejects_malformed() {
+        // Room versions <= 11 (`!opaque:server`) and port suffix.
+        assert_eq!(
+            parse_room_id("!abc:matrix.inblock.io").unwrap().as_str(),
+            "!abc:matrix.inblock.io"
+        );
+        assert_eq!(
+            parse_room_id("!abc:matrix.inblock.io:8448")
+                .unwrap()
+                .as_str(),
+            "!abc:matrix.inblock.io:8448"
+        );
+        // Room version 12 (reference hash, no `:server` suffix).
+        let v12 = "!4wudja6pmJV_VOpKxjr_Gz8_Kyim7KIcwlMEu7NDo2Q";
+        assert_eq!(parse_room_id(v12).unwrap().as_str(), v12);
+
+        for bad in [
+            "",
+            "!",
+            "abc:matrix.inblock.io",
+            "#alias:matrix.inblock.io",
+            "@user:matrix.inblock.io",
+            "!:matrix.inblock.io",
+            "!abc:",
+            "!a b:matrix.inblock.io",
+            "!abc\n:matrix.inblock.io",
+            "!abc\0:matrix.inblock.io",
+        ] {
+            assert!(parse_room_id(bad).is_err(), "{bad:?} must be rejected");
+        }
+    }
+
+    #[test]
+    fn dm_content_preserves_mention_pill_and_plain_markdown() {
+        let mention = RoomMention {
+            user_id: "@tim:matrix.inblock.io",
+            display: "Tim",
+        };
+        let with_mention = dm_content("[aqua/nuc10] CRITICAL: test", Some(&mention)).unwrap();
+        let v = serde_json::to_value(&with_mention).unwrap();
+        assert_eq!(
+            v["m.mentions"]["user_ids"],
+            serde_json::json!(["@tim:matrix.inblock.io"])
+        );
+        let html = v["formatted_body"].as_str().unwrap();
+        assert!(
+            html.contains("<a href=\"https://matrix.to/#/@tim:matrix.inblock.io\">Tim</a>"),
+            "{html}"
+        );
+        assert!(v["body"]
+            .as_str()
+            .unwrap()
+            .starts_with("[aqua/nuc10] CRITICAL: test"));
+
+        let plain = dm_content("plain **markdown**", None).unwrap();
+        let pv = serde_json::to_value(&plain).unwrap();
+        assert!(pv.get("m.mentions").is_none(), "{pv}");
+        assert_eq!(pv["body"], "plain **markdown**");
+
+        let bad_mention = RoomMention {
+            user_id: "not-a-mxid",
+            display: "Bad",
+        };
+        assert!(dm_content("hi", Some(&bad_mention)).is_err());
     }
 }
 
