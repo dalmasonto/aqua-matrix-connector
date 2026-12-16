@@ -19,7 +19,7 @@
 //! device with its own state directory, next to the primary bridge: it needs
 //! `--device-id` and the identity's `agent.pem` and `store/recovery.key`, never
 //! creates or rotates account-wide crypto state (see `aqua_matrix_agent::DeviceRole`),
-//! and leaves invites, `m.direct`, the display name and new DM rooms to the
+//! and leaves invites, `m.direct`, the display name, avatar and new DM rooms to the
 //! primary. It sends to rooms and existing DMs only.
 
 #![recursion_limit = "256"]
@@ -30,7 +30,7 @@ mod edit;
 mod matrix;
 
 use std::os::unix::fs::PermissionsExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use aqua_matrix_agent::{AgentConfig, DeviceRole};
@@ -70,6 +70,14 @@ struct Args {
         default_value = "Aqua System"
     )]
     display_name: String,
+    /// Avatar image path (PNG/JPEG) published for the identity on connect (idempotent).
+    #[arg(
+        long,
+        env = "AQUA_SYSTEM_BRIDGE_AVATAR",
+        value_name = "PATH",
+        value_parser = avatar_value_parser()
+    )]
+    avatar: Option<PathBuf>,
     /// Size cap for one fetched inbound attachment, in bytes (default 50 MiB).
     #[arg(long, env = "AQUA_SYSTEM_BRIDGE_ATTACHMENT_MAX_BYTES", default_value_t = aqua_system_bridge::attachments::DEFAULT_MAX_BYTES)]
     attachment_max_bytes: u64,
@@ -125,6 +133,24 @@ struct Args {
 enum InboundMedia {
     Fetch,
     Refuse,
+}
+
+/// Accept empty strings when parsing `--avatar` / `AQUA_SYSTEM_BRIDGE_AVATAR`
+/// so an empty env var (e.g. `AQUA_SYSTEM_BRIDGE_AVATAR=""` in a systemd
+/// drop-in) does not fail CLI parsing; [`Args::avatar_path`] normalizes empty
+/// and whitespace-only values to `None`.
+fn avatar_value_parser() -> impl clap::builder::TypedValueParser<Value = PathBuf> {
+    use clap::builder::TypedValueParser as _;
+    clap::builder::OsStringValueParser::new().map(PathBuf::from)
+}
+
+impl Args {
+    /// Configured avatar path, treating empty or whitespace-only values as unset.
+    fn avatar_path(&self) -> Option<&Path> {
+        self.avatar.as_deref().filter(|p| {
+            !p.as_os_str().is_empty() && !p.to_str().is_some_and(|s| s.trim().is_empty())
+        })
+    }
 }
 
 fn ensure_private_dir(p: &std::path::Path) -> anyhow::Result<()> {
@@ -313,6 +339,7 @@ async fn main() -> anyhow::Result<()> {
         cmd_rx,
         shutdown,
         args.display_name.clone(),
+        args.avatar_path().map(Path::to_path_buf),
         key_file,
     )
     .await;
@@ -342,4 +369,150 @@ fn spawn_shutdown_listener(shutdown: Arc<Notify>) {
         }
         shutdown.notify_one();
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::{Mutex, MutexGuard};
+
+    static ENV_LOCK: Mutex<()> = Mutex::new(());
+
+    /// Serializes CLI env tests and clears/restores `AQUA_SYSTEM_BRIDGE_*` vars
+    /// on drop so host env vars and parallel test threads never interfere.
+    struct EnvGuard {
+        _lock: MutexGuard<'static, ()>,
+        saved: Vec<(&'static str, Option<String>)>,
+    }
+
+    impl EnvGuard {
+        fn with(overrides: &[(&'static str, Option<&str>)]) -> Self {
+            let lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let mut saved = Vec::new();
+            for key in [
+                "AQUA_SYSTEM_BRIDGE_AVATAR",
+                "AQUA_SYSTEM_BRIDGE_DISPLAY_NAME",
+                "AQUA_SYSTEM_BRIDGE_DEVICE_ID",
+                "AQUA_SYSTEM_BRIDGE_SECONDARY",
+            ] {
+                saved.push((key, std::env::var(key).ok()));
+                std::env::remove_var(key);
+            }
+            for &(key, val) in overrides {
+                if !saved.iter().any(|(k, _)| *k == key) {
+                    saved.push((key, std::env::var(key).ok()));
+                }
+                match val {
+                    Some(v) => std::env::set_var(key, v),
+                    None => std::env::remove_var(key),
+                }
+            }
+            Self { _lock: lock, saved }
+        }
+    }
+
+    impl Drop for EnvGuard {
+        fn drop(&mut self) {
+            for (key, val) in &self.saved {
+                match val {
+                    Some(v) => std::env::set_var(key, v),
+                    None => std::env::remove_var(key),
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn clap_definition_is_consistent() {
+        use clap::CommandFactory as _;
+        Args::command().debug_assert();
+    }
+
+    #[test]
+    fn avatar_defaults_to_none_when_unset() {
+        let _env = EnvGuard::with(&[]);
+        let args = Args::try_parse_from(["aqua-system-bridged"]).unwrap();
+        assert!(args.avatar.is_none());
+        assert!(args.avatar_path().is_none());
+        assert_eq!(args.display_name, "Aqua System");
+    }
+
+    #[test]
+    fn avatar_parses_from_cli_flag() {
+        let _env = EnvGuard::with(&[]);
+        let args =
+            Args::try_parse_from(["aqua-system-bridged", "--avatar", "/etc/agent/avatar.png"])
+                .unwrap();
+        assert_eq!(args.avatar_path(), Some(Path::new("/etc/agent/avatar.png")));
+    }
+
+    #[test]
+    fn avatar_parses_from_env_and_cli_overrides_env() {
+        let _env = EnvGuard::with(&[("AQUA_SYSTEM_BRIDGE_AVATAR", Some("/from/env.jpg"))]);
+        let from_env = Args::try_parse_from(["aqua-system-bridged"]).unwrap();
+        assert_eq!(from_env.avatar_path(), Some(Path::new("/from/env.jpg")));
+
+        let overridden =
+            Args::try_parse_from(["aqua-system-bridged", "--avatar", "/from/cli.png"]).unwrap();
+        assert_eq!(overridden.avatar_path(), Some(Path::new("/from/cli.png")));
+    }
+
+    #[test]
+    fn empty_or_whitespace_avatar_env_is_treated_as_none() {
+        for blank in ["", "   ", "\t\n "] {
+            let _env = EnvGuard::with(&[("AQUA_SYSTEM_BRIDGE_AVATAR", Some(blank))]);
+            let args = Args::try_parse_from(["aqua-system-bridged"]).unwrap();
+            assert!(
+                args.avatar_path().is_none(),
+                "AQUA_SYSTEM_BRIDGE_AVATAR={blank:?} must resolve to None"
+            );
+        }
+    }
+
+    #[test]
+    fn empty_or_whitespace_cli_avatar_disables_env_avatar() {
+        let _env = EnvGuard::with(&[("AQUA_SYSTEM_BRIDGE_AVATAR", Some("/from/env.png"))]);
+        for blank in ["", "   "] {
+            let args = Args::try_parse_from(["aqua-system-bridged", "--avatar", blank]).unwrap();
+            assert!(
+                args.avatar_path().is_none(),
+                "--avatar {blank:?} must resolve to None"
+            );
+        }
+    }
+
+    #[test]
+    fn avatar_preserves_paths_with_interior_spaces() {
+        let _env = EnvGuard::with(&[]);
+        let args = Args::try_parse_from([
+            "aqua-system-bridged",
+            "--avatar",
+            "/home/user/my avatar.png",
+        ])
+        .unwrap();
+        assert_eq!(
+            args.avatar_path(),
+            Some(Path::new("/home/user/my avatar.png"))
+        );
+    }
+
+    #[test]
+    fn bare_avatar_flag_without_value_is_rejected() {
+        let _env = EnvGuard::with(&[]);
+        assert!(Args::try_parse_from(["aqua-system-bridged", "--avatar"]).is_err());
+    }
+
+    #[test]
+    fn secondary_accepts_avatar_flag_without_cli_conflict() {
+        let _env = EnvGuard::with(&[("AQUA_SYSTEM_BRIDGE_AVATAR", Some("/from/env.png"))]);
+        let args = Args::try_parse_from([
+            "aqua-system-bridged",
+            "--secondary",
+            "--device-id",
+            "SEC_DEVICE",
+        ])
+        .unwrap();
+        assert!(args.secondary);
+        assert_eq!(args.avatar_path(), Some(Path::new("/from/env.png")));
+    }
 }

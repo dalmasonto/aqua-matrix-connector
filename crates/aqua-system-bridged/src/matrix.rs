@@ -2,7 +2,7 @@
 //! See the crate docs in `main.rs` for the lifecycle.
 
 use std::os::unix::fs::PermissionsExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -53,12 +53,25 @@ fn unix_now() -> u64 {
         .unwrap_or(0)
 }
 
+/// Resolve the avatar path this bridge device should publish on initial connect.
+/// Mirrors `set_display_name`: only the primary device writes account-wide
+/// Matrix profile state; a secondary device leaves the avatar to the primary.
+fn avatar_for_role(role: DeviceRole, avatar: Option<&Path>) -> Option<&Path> {
+    match role {
+        DeviceRole::Primary => avatar.filter(|p| {
+            !p.as_os_str().is_empty() && !p.to_str().is_some_and(|s| s.trim().is_empty())
+        }),
+        DeviceRole::Secondary => None,
+    }
+}
+
 pub async fn run(
     config: AgentConfig,
     shared: Arc<Shared>,
     mut rx: mpsc::Receiver<SendCmd>,
     shutdown: Arc<Notify>,
     display_name: String,
+    avatar: Option<PathBuf>,
     key_file: PathBuf,
 ) {
     let mut first_cycle = true;
@@ -67,7 +80,7 @@ pub async fn run(
     let role = config.device_role;
     if role == DeviceRole::Secondary {
         tracing::info!(
-            "secondary device: invites, m.direct, the display name and new DM rooms stay with the primary bridge"
+            "secondary device: invites, m.direct, the display name, avatar and new DM rooms stay with the primary bridge"
         );
     }
     loop {
@@ -117,6 +130,12 @@ pub async fn run(
                 match agent.set_display_name(&display_name).await {
                     Ok(()) => tracing::info!("display name set to {display_name:?}"),
                     Err(e) => tracing::warn!("set display name failed: {e:#}"),
+                }
+            }
+            if let Some(path) = avatar_for_role(role, avatar.as_deref()) {
+                match agent.set_avatar(path).await {
+                    Ok(()) => tracing::info!("avatar set from {path:?}"),
+                    Err(e) => tracing::warn!("set avatar failed ({path:?}): {e:#}"),
                 }
             }
             tracing::info!(did = %agent.did(), mxid = %agent.user_id(), "identity");
@@ -786,5 +805,22 @@ mod tests {
             MissingDm::for_new_message(DeviceRole::Secondary),
             MissingDm::LeaveToPrimary
         );
+    }
+
+    #[test]
+    fn only_the_primary_sets_the_profile_avatar() {
+        let p = Path::new("/etc/agent/avatar.png");
+        assert_eq!(avatar_for_role(DeviceRole::Primary, Some(p)), Some(p));
+        assert_eq!(avatar_for_role(DeviceRole::Primary, None), None);
+        assert_eq!(
+            avatar_for_role(DeviceRole::Primary, Some(Path::new(""))),
+            None
+        );
+        assert_eq!(
+            avatar_for_role(DeviceRole::Primary, Some(Path::new("   "))),
+            None
+        );
+        assert_eq!(avatar_for_role(DeviceRole::Secondary, Some(p)), None);
+        assert_eq!(avatar_for_role(DeviceRole::Secondary, None), None);
     }
 }
